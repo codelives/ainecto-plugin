@@ -191,6 +191,24 @@ test('reads the list only when the number changes, from its own cursor, never la
   }
 })
 
+test('a session under a listed folder asks only for its project and keeps its own list', async ($, on) => {
+  const uuid = '062cebea-ffbf-4c7c-90b0-acd04502d447'
+  const state = { unread: 1, list: () => ({ items: [note('a', 10)], nextCursor: 'tok1', hasMore: false }) }
+  const s = stubs(on, state)
+  await $.session.start({
+    surface: 'terminal',
+    isInteractive: true,
+    cwd: '/Users/ryan/project/workspace/ecorbit/ssdam/ssdam-admin',
+  })
+  await s.clock.advance(1)
+  await s.clock.advance(30_000)
+
+  expect(summaryCalls(s.calls).at(-1)?.args).toEqual({ projectUuids: [uuid] })
+  expect(listCalls(s.calls).map((c) => c.args)).toEqual([{ cursor: 'earliest', limit: 50, projectUuids: [uuid] }])
+  expect((s.saved.get(`${INBOX}:${uuid}`) as any).cursor).toBe('tok1')
+  expect(s.saved.has(INBOX)).toBe(false)
+})
+
 test('waits out retryAfterSeconds before reading the list again', async ($, on) => {
   let limited = true
   const state = {

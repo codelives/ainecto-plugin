@@ -28,6 +28,7 @@ import {
   readItems,
   replyTarget,
   retryAfterMs,
+  scopeFor,
   SERVER_CANDIDATES,
   shouldFetchList,
   statusText,
@@ -62,6 +63,7 @@ let replying = null
 let draft = ''
 let callSeq = 0
 let quickRetries = 0
+let scope = {} // the session folder's AiNecto project filter (scopeFor)
 let interval = POLL_MS
 let failures = 0
 let listFailures = 0
@@ -122,7 +124,8 @@ async function useServer($, name) {
 }
 
 function inboxKey() {
-  return 'inbox:' + server + ':' + user
+  // A scoped pane keeps its own position and list, apart from the unfiltered ones.
+  return 'inbox:' + server + ':' + user + (scope.projectUuids ? ':' + scope.projectUuids.join(',') : '')
 }
 
 // Takes what the shared record holds. A notification this session has not seen still gets its toast.
@@ -225,7 +228,7 @@ function failed($, now, message, why) {
 
 async function fetchList($, now) {
   const sent = cursor
-  const r = await callTool($, 'list_notifications', listArgs(cursor))
+  const r = await callTool($, 'list_notifications', listArgs(cursor, scope))
   if (!r.ok) {
     $.ui.log(`ainecto list_notifications not read: ${r.error}`, { to: 'debug' })
     if (blockedUntil > now) return
@@ -288,7 +291,7 @@ async function poll($, force = false) {
       return
     }
     await storeKey($, key, { ...rec, nextAt: now + POLL_MS }) // this session reads; the others wait
-    const r = await callTool($, 'get_my_work_summary', {})
+    const r = await callTool($, 'get_my_work_summary', scope)
     if (!r.ok) {
       failed($, now, '동기화 실패', { server, error: r.error })
       await saveInbox($, key, now, nextPollAt)
@@ -379,6 +382,7 @@ function clock(ms) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
+    scope = scopeFor(e.cwd)
     await loadSaved($)
     $.clock.every(POLL_MS, () => poll($))
     $.clock.after(1, () => poll($))

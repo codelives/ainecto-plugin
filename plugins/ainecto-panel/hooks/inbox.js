@@ -168,8 +168,20 @@ export function retryAfterMs(error) {
  * `latest`: with its own nextCursor the server neither reads nor moves the connection's saved
  * position; the first read uses `saved`, which reads from that position without moving it.
  */
-export function listArgs(cursor) {
-  return { cursor: cursor || 'saved', limit: 50 };
+export function listArgs(cursor, scope = {}) {
+  // A filter the connection has not read yet starts from now under `saved`, so a scoped pane starts from the kept items.
+  return { cursor: cursor || (scope.projectUuids ? 'earliest' : 'saved'), limit: 50, ...scope };
+}
+
+// Local change (ryan, 2026-11-01), not for commit: sessions under these folders show only these AiNecto projects.
+const PROJECT_SCOPES = [
+  { dir: '/Users/ryan/project/workspace/ecorbit/ssdam', projectUuids: ['062cebea-ffbf-4c7c-90b0-acd04502d447'] },
+];
+
+/** The filter for a session's folder: { projectUuids } under a listed folder, otherwise {}. */
+export function scopeFor(cwd) {
+  const hit = PROJECT_SCOPES.find((s) => cwd === s.dir || String(cwd ?? '').startsWith(s.dir + '/'));
+  return hit ? { projectUuids: hit.projectUuids } : {};
 }
 
 /** One status line under the prompt. */
