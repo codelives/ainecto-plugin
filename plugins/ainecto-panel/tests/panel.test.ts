@@ -62,15 +62,30 @@ const PANE = {
 } as const
 
 // Shared stubs. `state.unread` drives the summary; `state.list` answers list_notifications.
-function stubs(on: any, state: { unread: number; list: (args: any) => unknown }) {
+// `state.userId` is who the connection is signed in as; `state.fail` answers a call instead of the tool.
+type State = {
+  unread: number
+  list: (args: any) => unknown
+  userId?: string
+  fail?: (tool: string, args: any) => unknown
+}
+
+const INBOX = 'inbox:ai-erd:user-a'
+
+function stubs(on: any, state: State, seed: Record<string, unknown> = {}) {
   const calls: Call[] = []
   const toasts: string[] = []
   const opened: any[] = []
-  const saved = new Map<string, unknown>()
+  const saved = new Map<string, unknown>(Object.entries(seed))
   const clock = mock.clock(on, { now: 1_000_000 })
   on('store.get', ($: any, e: any) => ({ value: saved.get(e.key) }))
   on('store.set', ($: any, e: any) => {
     saved.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...saved.keys()] }))
+  on('store.delete', ($: any, e: any) => {
+    saved.delete(e.key)
     return { value: undefined }
   })
   on('tool.list', () => ({
@@ -81,6 +96,9 @@ function stubs(on: any, state: { unread: number; list: (args: any) => unknown })
   }))
   on('mcp.call', ($: any, e: any) => {
     calls.push({ server: e.server, tool: e.tool, args: e.args })
+    const failed = state.fail?.(e.tool, e.args)
+    if (failed) return failed
+    if (e.tool === 'identity_get_self') return { value: res({ userId: state.userId ?? 'user-a' }) }
     if (e.tool === 'get_my_work_summary') return { value: res(summary(state.unread)) }
     if (e.tool === 'list_notifications') return { value: res(state.list(e.args)) }
     if (e.tool === 'mark_notifications_read') {
@@ -115,6 +133,29 @@ function stubs(on: any, state: { unread: number; list: (args: any) => unknown })
 }
 
 const listCalls = (calls: Call[]) => calls.filter((c) => c.tool === 'list_notifications')
+const summaryCalls = (calls: Call[]) => calls.filter((c) => c.tool === 'get_my_work_summary')
+
+const start = ($: any) => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+
+// How the server's refusals reach the mod: a thrown MCP error, or a result flagged isError.
+const refusals = {
+  thrown: (text: string) => ({ deny: text }),
+  isError: (text: string) => ({ value: { content: [{ type: 'text', text }], isError: true } }),
+}
+const MISMATCH = 'MCP error -32602: Invalid params: CURSOR_STREAM_MISMATCH: this cursor belongs to a different filter'
+
+// Runs the clock tick by tick and returns the gaps, in ms, between reads of the summary.
+async function readGaps(s: { calls: Call[]; clock: any }, ticks: number) {
+  const at: number[] = []
+  let time = 0
+  for (let i = 0; i < ticks; i++) {
+    const before = summaryCalls(s.calls).length
+    await s.clock.advance(30_000)
+    time += 30_000
+    if (summaryCalls(s.calls).length > before) at.push(time)
+  }
+  return at.slice(1).map((t, i) => t - at[i])
+}
 
 test('reads the list only when the number changes, from its own cursor, never latest or ack', async ($, on) => {
   const state = {
@@ -128,10 +169,11 @@ test('reads the list only when the number changes, from its own cursor, never la
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   await s.clock.advance(1)
 
-  expect(s.calls[0]).toEqual({ server: 'ai-erd', tool: 'get_my_work_summary', args: {} })
+  expect(s.calls[0]).toEqual({ server: 'ai-erd', tool: 'identity_get_self', args: {} })
+  expect(summaryCalls(s.calls)[0]).toEqual({ server: 'ai-erd', tool: 'get_my_work_summary', args: {} })
   expect(listCalls(s.calls).map((c) => c.args)).toEqual([{ cursor: 'saved', limit: 50 }])
   expect(s.saved.get('server')).toBe('ai-erd')
-  expect(s.saved.get('cursor:ai-erd')).toBe('tok1')
+  expect((s.saved.get(INBOX) as any).cursor).toBe('tok1')
 
   // Same number: the summary is read, the list is not.
   await s.clock.advance(30_000)
@@ -139,7 +181,7 @@ test('reads the list only when the number changes, from its own cursor, never la
 
   // The number changed: read on from the pane's own cursor.
   state.unread = 4
-  await s.clock.advance(30_000)
+  await s.clock.advance(60_000) // the unchanged read above widened the wait to 60 s
   expect(listCalls(s.calls).map((c) => c.args.cursor)).toEqual(['saved', 'tok1'])
   expect(s.toasts).toEqual(['AiNecto · summary b'])
 
@@ -238,6 +280,7 @@ test('a server that connects after the session starts is picked up within second
   on('mcp.call', ($: any, e: any) => {
     calls.push(`${e.server} ${e.tool}`)
     if (!connected) return { deny: 'no connected MCP tool' }
+    if (e.tool === 'identity_get_self') return { value: res({ userId: 'user-a' }) }
     if (e.tool === 'get_my_work_summary') return { value: res(summary(5)) }
     return { value: res({ items: [], nextCursor: 't', hasMore: false }) }
   })
@@ -274,4 +317,239 @@ test('a server that is listed but refuses the call shows which server and why, n
   expect(await ui.find({ type: 'Text', text: /동기화 실패 \(ai-erd\)$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /원인: .*refused by the host/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /서버: ai-erd/ })).toBeDefined()
+})
+
+for (const [form, refuse] of Object.entries(refusals)) {
+  test(`a refused cursor (${form}) is dropped once and reading starts over`, async ($, on) => {
+    const state = {
+      unread: 3,
+      list: () => ({ items: [note('a', 10)], nextCursor: 'tok1', hasMore: false }),
+      fail: (tool: string, args: any) =>
+        tool === 'list_notifications' && args.cursor === 'foreign' ? refuse(MISMATCH) : undefined,
+    }
+    const s = stubs(on, state, { [INBOX]: { at: 1, cursor: 'foreign', items: [] } })
+    await start($)
+    await s.clock.advance(1)
+    expect(listCalls(s.calls).map((c) => c.args.cursor)).toEqual(['foreign'])
+    expect((s.saved.get(INBOX) as any).cursor ?? null).toBe(null)
+
+    await s.clock.advance(30_000)
+    await s.clock.advance(3_600_000)
+    expect(listCalls(s.calls).map((c) => c.args.cursor)).toEqual(['foreign', 'saved'])
+    expect((s.saved.get(INBOX) as any).cursor).toBe('tok1')
+  })
+}
+
+test('a list that keeps failing backs off instead of retrying every tick', async ($, on) => {
+  const state = {
+    unread: 3,
+    list: () => ({ items: [] }),
+    fail: (tool: string) => (tool === 'list_notifications' ? refusals.thrown(MISMATCH) : undefined),
+  }
+  const s = stubs(on, state)
+  await start($)
+  await s.clock.advance(1)
+  for (let i = 0; i < 120; i++) await s.clock.advance(30_000) // one hour
+  // 1 h at 30 s would be 120 reads; at the 5-minute ceiling it is about a dozen, plus the climb.
+  expect(listCalls(s.calls).length).toBeLessThanOrEqual(16)
+  expect(summaryCalls(s.calls).length).toBeLessThanOrEqual(16)
+})
+
+test('saved state is per user: another user neither reads nor touches it, and old keys are removed', async ($, on) => {
+  const state = {
+    unread: 1,
+    userId: 'user-b',
+    list: (args: any) => ({ items: [note('b', 10)], nextCursor: 'tok-b', hasMore: false, asked: args.cursor }),
+  }
+  const mine = { at: 1, cursor: 'tok-a', items: [note('a', 9)] }
+  const s = stubs(on, state, {
+    [INBOX]: mine,
+    'cursor:ai-erd': 'old',
+    'items:ai-erd': [note('old', 1)],
+    'cursor:ai-erd:062cebea-ffbf-4c7c-90b0-acd04502d447': 'old-scoped',
+  })
+  await start($)
+  await s.clock.advance(1)
+
+  expect(listCalls(s.calls).map((c) => c.args.cursor)).toEqual(['saved'])
+  expect(s.saved.get(INBOX)).toEqual(mine)
+  expect((s.saved.get('inbox:ai-erd:user-b') as any).cursor).toBe('tok-b')
+  expect([...s.saved.keys()].filter((k) => /^(cursor|items):/.test(k))).toEqual([])
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /summary b/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /summary a/ })).toBeUndefined()
+})
+
+test('signing in as someone else mid-session moves to that user once the cursor is refused', async ($, on) => {
+  const state: State = {
+    unread: 1,
+    userId: 'user-a',
+    list: () => ({ items: [], nextCursor: 'tok-a', hasMore: false }),
+  }
+  const s = stubs(on, state)
+  await start($)
+  await s.clock.advance(1)
+
+  state.userId = 'user-b'
+  state.unread = 2
+  state.fail = (tool, args) =>
+    tool === 'list_notifications' && args.cursor === 'tok-a' ? refusals.thrown(MISMATCH) : undefined
+  await s.clock.advance(30_000)
+  await s.clock.advance(30_000)
+
+  expect(listCalls(s.calls).map((c) => c.args.cursor)).toEqual(['saved', 'tok-a', 'saved'])
+  expect((s.saved.get(INBOX) as any).cursor ?? null).toBe(null)
+  expect((s.saved.get('inbox:ai-erd:user-b') as any).cursor).toBe('tok-a')
+})
+
+test('an unchanged result widens the wait to at most 5 minutes; a change returns it to 30 seconds', async ($, on) => {
+  const state = { unread: 1, list: () => ({ items: [], nextCursor: 't', hasMore: false }) }
+  const s = stubs(on, state)
+  await start($)
+  await s.clock.advance(1)
+
+  expect(await readGaps(s, 35)).toEqual([60_000, 120_000, 240_000, 300_000, 300_000])
+
+  state.unread = 2
+  const gaps = await readGaps(s, 20)
+  // The first read that sees the change comes within 5 minutes, and from it the wait is 30 s again.
+  expect(gaps[0]).toBe(30_000)
+  expect(gaps.slice(0, 3)).toEqual([30_000, 60_000, 120_000])
+})
+
+test('a page of backlog keeps the 30-second pace until it is read', async ($, on) => {
+  let pages = 4
+  const state = {
+    unread: 1,
+    list: () => ({ items: [], nextCursor: 't' + pages, hasMore: --pages > 0 }),
+  }
+  const s = stubs(on, state)
+  await start($)
+  await s.clock.advance(1)
+  expect((await readGaps(s, 4)).slice(0, 2)).toEqual([30_000, 30_000])
+  expect(listCalls(s.calls).length).toBe(4)
+})
+
+test('one read serves every session: a session leaves its result, another takes it without reading', async ($, on) => {
+  // Reader: what a session leaves behind after a read.
+  const state = { unread: 7, list: () => ({ items: [note('a', 10)], nextCursor: 'tok1', hasMore: false }) }
+  const s = stubs(on, state)
+  await start($)
+  await s.clock.advance(1)
+  const left = s.saved.get(INBOX) as any
+  expect(left).toMatchObject({ cursor: 'tok1', hasMore: false, lastUnread: 7, view: { unread: 7 } })
+  expect(left.nextAt).toBeGreaterThan(1_000_001)
+
+  // Another session reads in the meantime and pushes the next read out: this one only takes its result.
+  const before = s.calls.length
+  s.saved.set(INBOX, {
+    ...left,
+    at: left.at + 29_000,
+    nextAt: left.at + 330_000,
+    cursor: 'tok2',
+    lastUnread: 8,
+    items: [note('b', 11), note('a', 10)],
+    view: { ...left.view, unread: 8 },
+  })
+  state.unread = 99
+  await s.clock.advance(30_000)
+  expect(s.calls.length).toBe(before)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /안 읽음 8/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /summary b/ })).toBeDefined()
+  expect(s.toasts).toContain('AiNecto · summary b')
+
+  // The list position it took is the one it reads on from when its turn comes.
+  await s.clock.advance(300_000)
+  expect(summaryCalls(s.calls).length).toBe(2)
+  expect(listCalls(s.calls).at(-1)?.args.cursor).toBe('tok2')
+})
+
+test('a session that starts on a fresh result reads nothing but who it is', async ($, on) => {
+  const state = { unread: 99, list: () => ({ items: [], nextCursor: 't', hasMore: false }) }
+  const fresh = {
+    at: 1_000_000,
+    nextAt: 1_100_000,
+    interval: 60_000,
+    view: { unread: 7, unreadCapped: false, unreadByKind: {}, mentions: [], todos: [], todosOpen: 0, cards: [], cardCounts: {}, cardsHasMore: false },
+    items: [note('a', 10)],
+    cursor: 'tok1',
+    hasMore: false,
+    lastUnread: 7,
+  }
+  const s = stubs(on, state, { [INBOX]: fresh })
+  await start($)
+  await s.clock.advance(1)
+  expect(s.calls.map((c) => c.tool)).toEqual(['identity_get_self'])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /안 읽음 7/ })).toBeDefined()
+  expect(s.toasts).toEqual([])
+})
+
+const LIMITED = {
+  'the JSON-RPC message': 'MCP error 429: Too many calls: at most 600 per 60 seconds for all tools. Retry after 2026-11-02T06:00:00Z (90 seconds). Nothing ran.',
+  'the HTTP body': 'Error POSTing to endpoint (HTTP 429): {"jsonrpc":"2.0","error":{"code":429,"data":{"code":"MCP_RATE_LIMITED","retryAfterSeconds":90}}}',
+}
+for (const [shape, text] of Object.entries(LIMITED)) {
+  test(`a 429 (${shape}) waits out the time it names, with no quick retries, even for a manual sync`, async ($, on) => {
+    let limited = true
+    const state = {
+      unread: 1,
+      list: () => ({ items: [], nextCursor: 't', hasMore: false }),
+      fail: (tool: string) => (limited && tool === 'get_my_work_summary' ? refusals.thrown(text) : undefined),
+    }
+    const s = stubs(on, state)
+    await start($)
+    await s.clock.advance(1)
+    expect(summaryCalls(s.calls).length).toBe(1)
+
+    limited = false
+    await $.command.run({ command: 'ainecto', args: 'sync' })
+    await s.clock.advance(5_000)
+    await s.clock.advance(55_000) // 60 s: still inside the 90
+    expect(summaryCalls(s.calls).length).toBe(1)
+    expect((s.saved.get(INBOX) as any).blockedUntil).toBeGreaterThan(1_000_000 + 90_000)
+
+    await s.clock.advance(60_000) // 120 s: past it
+    expect(summaryCalls(s.calls).length).toBe(2)
+  })
+}
+
+test('a 429 another session met holds this one too', async ($, on) => {
+  const state = { unread: 1, list: () => ({ items: [], nextCursor: 't', hasMore: false }) }
+  const s = stubs(on, state, { [INBOX]: { at: 1, blockedUntil: 1_000_000 + 90_000, nextAt: 1_000_000 + 90_000 } })
+  await start($)
+  await s.clock.advance(1)
+  await $.command.run({ command: 'ainecto', args: 'sync' })
+  expect(summaryCalls(s.calls).length).toBe(0)
+  await s.clock.advance(90_000)
+  expect(summaryCalls(s.calls).length).toBe(1)
+})
+
+test('repeated failures back off: a few quick retries, then doubling up to 5 minutes', async ($, on) => {
+  let down = false
+  const state = {
+    unread: 1,
+    list: () => ({ items: [], nextCursor: 't', hasMore: false }),
+    fail: (tool: string) => (down && tool === 'get_my_work_summary' ? refusals.thrown('connection lost') : undefined),
+  }
+  const s = stubs(on, state)
+  await start($)
+  await s.clock.advance(1)
+  down = true
+  await s.clock.advance(30_000)
+  const first = summaryCalls(s.calls).length // the failing read
+  await s.clock.advance(30_000) // the quick retries (6 × 5 s)
+  expect(summaryCalls(s.calls).length).toBe(first + 6)
+
+  const gaps = await readGaps(s, 40)
+  expect(gaps.slice(0, 4)).toEqual([60_000, 120_000, 240_000, 300_000])
+  expect(Math.max(...gaps)).toBe(300_000)
+
+  down = false
+  await s.clock.advance(300_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /안 읽음 1/ })).toBeDefined()
 })

@@ -6,6 +6,10 @@
 /** Notifications kept in the pane, newest first. */
 export const KEEP = 100;
 
+/** The wait between reads of the numbers: from POLL_MS while they change, up to POLL_MAX_MS while they do not. */
+export const POLL_MS = 30_000;
+export const POLL_MAX_MS = 300_000;
+
 /** Server names tried when the session's tool list names no AiNecto server, in order. */
 export const SERVER_CANDIDATES = [
   'ainecto', // `npx ainecto setup` and the ainecto plugin
@@ -128,6 +132,35 @@ export function shouldFetchList({ unread, lastUnread, hasMore, now, retryAt }) {
   if (now < (retryAt ?? 0)) return false;
   if (hasMore) return true;
   return lastUnread === undefined || lastUnread === null || unread !== lastUnread;
+}
+
+/** The wait after this one: doubled up to POLL_MAX_MS while nothing changes, otherwise back to POLL_MS. */
+export function nextInterval(interval, settled) {
+  return settled ? Math.min(interval * 2, POLL_MAX_MS) : POLL_MS;
+}
+
+/** The wait after the n-th failure in a row: POLL_MS, doubling, at most POLL_MAX_MS. */
+export function backoffDelay(failures) {
+  return Math.min(POLL_MS * 2 ** Math.min(failures - 1, 10), POLL_MAX_MS);
+}
+
+/**
+ * Whether the server refused the arguments. list_notifications sends only a cursor and a limit, so
+ * that means the cursor: another user's, another filter's, or not one this server issued.
+ */
+export function isCursorRejected(error) {
+  return /CURSOR_STREAM_MISMATCH|INVALID_CURSOR|INVALID_PARAMS|Invalid params/.test(String(error ?? ''));
+}
+
+/**
+ * The wait a rate limit names, in ms, or null when the error is not one or names no time. `$.mcp.call`
+ * shows no HTTP headers, so this reads the server's message or body, which carry the Retry-After value.
+ */
+export function retryAfterMs(error) {
+  const text = String(error ?? '');
+  if (!/MCP_RATE_LIMITED|Too many calls|\b429\b/.test(text)) return null;
+  const m = text.match(/retryAfterSeconds\D{0,4}(\d+)|Retry-After\D{0,4}(\d+)|\((\d+) seconds\)/i);
+  return m ? Number(m[1] ?? m[2] ?? m[3]) * 1000 : null;
 }
 
 /**

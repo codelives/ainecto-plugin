@@ -25,7 +25,11 @@ Code. It talks only to the AiNecto MCP server you already connected (`npx -y ain
 
 ## How it reads AiNecto
 
-- **Numbers**: `get_my_work_summary` every 30 seconds. It is read-only and has no rate limit.
+- **Numbers**: `get_my_work_summary`, every 30 seconds while they change. While nothing changes the wait doubles
+  up to 5 minutes, so a new notification can show up to 5 minutes late (`/ainecto sync` or **동기화** reads now).
+  All open sessions share one record in the plugin store: one of them reads and the others take its result.
+- **Failures**: a few quick retries, then a doubling wait up to 5 minutes. A rate limit (429) waits out the time
+  it names, in every session, and a manual sync waits with it.
 - **Notification list**: `list_notifications`, only when the unread number changes (and while it catches up
   on a backlog). That tool allows one call per 30 seconds per connection, and the agent in your session
   shares that connection, so the pane calls it rarely and waits out `retryAfterSeconds`.
@@ -33,6 +37,9 @@ Code. It talks only to the AiNecto MCP server you already connected (`npx -y ain
   `latest`. Its first read uses `saved` (which reads from the connection's position without moving it), and
   after that it reads on from its own `nextCursor`, kept in the plugin store — the server neither reads
   nor moves the saved position for that kind of call. Restarting Claude Code continues from there.
+- **Per user.** What the pane saves is keyed by server and signed-in user (`identity_get_self`, once per
+  connection), so another account never gets your cursor or list. If the server refuses a cursor anyway, the pane
+  drops it, reads from `saved` again and checks who is signed in.
 - **Writes** happen only when you press a button: `mark_notifications_read` (**확인**) and
   `create_comments` (**답하기**, as a reply under the comment's thread).
 

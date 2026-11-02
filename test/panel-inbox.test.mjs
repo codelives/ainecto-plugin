@@ -3,17 +3,23 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyRead,
+  backoffDelay,
   buildTabs,
   cardUrl,
   groupOf,
+  isCursorRejected,
   KEEP,
   listArgs,
   mergeNotifications,
   mutationId,
+  nextInterval,
   parseToolResult,
   pickServer,
+  POLL_MAX_MS,
+  POLL_MS,
   readItems,
   replyTarget,
+  retryAfterMs,
   shouldFetchList,
   statusText,
   summaryView,
@@ -225,4 +231,36 @@ test('mutationId: stable for the same item and text, different otherwise, at mos
   assert.notEqual(mutationId('n1', '좋아요'), mutationId('n1', '좋아요!'));
   assert.notEqual(mutationId('n1', 'x'), mutationId('n2', 'x'));
   assert.ok(mutationId('x'.repeat(200), 'y').length <= 128);
+});
+
+test('nextInterval: doubles while settled up to the ceiling, 30 s as soon as it is not', () => {
+  assert.equal(POLL_MS, 30_000);
+  assert.equal(POLL_MAX_MS, 300_000);
+  assert.equal(nextInterval(30_000, true), 60_000);
+  assert.equal(nextInterval(240_000, true), POLL_MAX_MS);
+  assert.equal(nextInterval(POLL_MAX_MS, true), POLL_MAX_MS);
+  assert.equal(nextInterval(POLL_MAX_MS, false), POLL_MS);
+});
+
+test('backoffDelay: 30 s, doubling, capped at the ceiling however long it fails', () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map(backoffDelay), [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]);
+  assert.equal(backoffDelay(5000), POLL_MAX_MS);
+});
+
+test('isCursorRejected: the server refusing the arguments, not other failures', () => {
+  assert.equal(isCursorRejected('MCP error -32602: Invalid params: CURSOR_STREAM_MISMATCH: …'), true);
+  assert.equal(isCursorRejected('Invalid params: INVALID_CURSOR: cursor is not a token this server issued'), true);
+  assert.equal(isCursorRejected('{"code":"INVALID_PARAMS"}'), true);
+  assert.equal(isCursorRejected('connection lost'), false);
+  assert.equal(isCursorRejected('MCP error 429: Too many calls'), false);
+  assert.equal(isCursorRejected(undefined), false);
+});
+
+test('retryAfterMs: reads the wait from a rate limit, and only from a rate limit', () => {
+  assert.equal(retryAfterMs('MCP error 429: Too many calls: … Retry after 2026-11-02T06:00:00Z (90 seconds). Nothing ran.'), 90_000);
+  assert.equal(retryAfterMs('HTTP 429: {"error":{"data":{"code":"MCP_RATE_LIMITED","retryAfterSeconds":12}}}'), 12_000);
+  assert.equal(retryAfterMs('HTTP 429 Retry-After: 7'), 7_000);
+  assert.equal(retryAfterMs('HTTP 429 with no time'), null);
+  assert.equal(retryAfterMs('request timed out (30 seconds)'), null);
+  assert.equal(retryAfterMs(undefined), null);
 });
