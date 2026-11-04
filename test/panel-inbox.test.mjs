@@ -111,7 +111,7 @@ test('summaryView: normalizes the real response shape', () => {
   assert.deepEqual(summaryView(undefined).cards, []);
 });
 
-test('mergeNotifications: dedupes by id, higher seq wins, redacted removes, newest first, capped', () => {
+test('mergeNotifications: dedupes by id, higher seq wins, newest first, capped', () => {
   const a = mergeNotifications([], [note('x', 1), note('y', 2)]);
   assert.deepEqual(a.items.map((i) => i.id), ['y', 'x']);
   assert.deepEqual(a.fresh.map((i) => i.id), ['y', 'x']);
@@ -125,9 +125,6 @@ test('mergeNotifications: dedupes by id, higher seq wins, redacted removes, newe
 
   const older = mergeNotifications(grown.items, [note('x', 3)]);
   assert.equal(older.items.find((i) => i.id === 'x').seq, 5, 'an older copy never replaces a newer one');
-
-  const redacted = mergeNotifications(grown.items, [{ id: 'y', seq: 9, redacted: true }]);
-  assert.deepEqual(redacted.items.map((i) => i.id), ['x']);
 
   const many = Array.from({ length: KEEP + 10 }, (_, i) => note(`k${i}`, i + 1));
   const capped = mergeNotifications([], many);
@@ -177,7 +174,7 @@ test('replyTarget and threadRoot: card or document, reply under the thread root'
 });
 
 test('readItems and applyRead: id and seq out, ok results become read', () => {
-  const items = [note('a', 1), note('b', 2), { id: 'c', seq: 3, redacted: true }];
+  const items = [note('a', 1), note('b', 2)];
   assert.deepEqual(readItems(items), [
     { id: 'a', seq: 1 },
     { id: 'b', seq: 2 },

@@ -300,7 +300,7 @@ function summaryView(s) {
 
 /**
  * Merges notifications into the kept list. Same id: the higher seq wins (a grouped entry that
- * grew). A redacted item removes its id. Newest (highest seq) first, at most `keep`.
+ * grew). Newest (highest seq) first, at most `keep`. The server leaves out items the viewer can no longer read.
  * @returns {{ items: any[], fresh: any[] }} fresh = items that are new or grew, newest first
  */
 function mergeNotifications(existing, incoming, keep = KEEP) {
@@ -308,10 +308,6 @@ function mergeNotifications(existing, incoming, keep = KEEP) {
   const fresh = [];
   for (const it of incoming ?? []) {
     if (!it || !it.id) continue;
-    if (it.redacted) {
-      byId.delete(it.id);
-      continue;
-    }
     const old = byId.get(it.id);
     if (old && Number(old.seq) >= Number(it.seq)) continue;
     byId.set(it.id, it);
@@ -381,7 +377,7 @@ function threadRoot(comments, commentId) {
 
 /** mark_notifications_read items for these notifications. */
 function readItems(items) {
-  return items.filter((it) => it && it.id && !it.redacted).map((it) => ({ id: it.id, seq: it.seq }));
+  return items.filter((it) => it && it.id).map((it) => ({ id: it.id, seq: it.seq }));
 }
 
 /**
@@ -760,10 +756,10 @@ const CARD_HEADS = {
 /**
  * A list_notifications item as the card the alerts tab draws.
  * @returns {{ key, id, seq, kind, head, mark, label, title, path, copy, at, url, unread, ask, button,
- *   openChat: string | null, item } | null} null for a redacted item
+ *   openChat: string | null, item } | null} null for an item without an id
  */
 function alertCard(item) {
-  if (!item || !item.id || item.redacted) return null;
+  if (!item || !item.id) return null;
   const kind = String(item.kind ?? '');
   const [head, mark, askKey] = CARD_HEADS[kind] ?? (kind.startsWith('CARD_') ? ['업무 알림', '•', 'work'] : ['알림', '•', 'work']);
   const title = item.target?.title ?? '';
@@ -796,7 +792,7 @@ function alertCard(item) {
   };
 }
 
-/** The alerts tab's cards from one list_notifications page (newest first, redacted items dropped). */
+/** The alerts tab's cards from one list_notifications page (newest first). */
 function alertCards(items) {
   return (items ?? []).map(alertCard).filter(Boolean);
 }

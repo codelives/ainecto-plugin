@@ -205,8 +205,8 @@ test('alertCard: head per kind, one button wording, label without the title, pat
   const chat = alertCard(item('CONVERSATION_MESSAGE', { target: { type: 'CONVERSATION', uuid: CHAT, title: null } }));
   assert.equal(chat.openChat, CHAT);
   assert.equal(chat.button, null, 'a chat notification opens the chat instead');
-  assert.equal(alertCard({ id: 'x', seq: 1, redacted: true }), null);
-  assert.equal(alertCards([item('COMMENT_MENTIONED'), { id: 'x', redacted: true }]).length, 1);
+  assert.equal(alertCard({ seq: 1 }), null);
+  assert.equal(alertCards([item('COMMENT_MENTIONED'), { seq: 2 }]).length, 1);
 });
 
 test('contextForClaude: marked as not an instruction, only server values, within 4 KiB, refs for the original', () => {
